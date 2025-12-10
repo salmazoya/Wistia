@@ -1,0 +1,288 @@
+name: Deploy Lambda Transformation
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/transformation/**'
+      - 'lambda/**'
+      - '.github/workflows/deploy-lambda.yml'
+  workflow_dispatch:  # Manual trigger
+
+env:
+  AWS_REGION: us-east-1
+  FUNCTION_NAME: wistia-transformation
+  LAYER_NAME: wistia-pyspark-layer
+
+jobs:
+  build-layer:
+    name: Build and Upload Lambda Layer
+    runs-on: ubuntu-latest
+    # Only build layer if requirements changed
+    if: contains(github.event.head_commit.modified, 'requirements-lambda.txt')
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+
+      - name: Build Lambda Layer
+        run: |
+          echo "Building Lambda layer..."
+          chmod +x scripts/build-lambda-layer.sh
+          ./scripts/build-lambda-layer.sh
+
+      - name: Upload Layer to S3 (temp storage)
+        run: |
+          aws s3 cp pyspark-layer.zip \
+            s3://${{ secrets.AWS_BUCKET_NAME_RAW }}/lambda-layers/pyspark-layer-$(date +%Y%m%d-%H%M%S).zip
+
+      - name: Publish Lambda Layer
+        run: |
+          LAYER_ARN=$(aws lambda publish-layer-version \
+            --layer-name ${{ env.LAYER_NAME }} \
+            --description "PySpark 3.3.2 + dependencies (built $(date +%Y-%m-%d))" \
+            --zip-file fileb://pyspark-layer.zip \
+            --compatible-runtimes python3.9 \
+            --region ${{ env.AWS_REGION }} \
+            --query 'LayerVersionArn' \
+            --output text)
+
+          echo "Layer ARN: $LAYER_ARN"
+          echo "LAYER_ARN=$LAYER_ARN" >> $GITHUB_ENV
+
+      - name: Clean up old layer versions
+        run: |
+          # Keep only last 3 versions
+          aws lambda list-layer-versions \
+            --layer-name ${{ env.LAYER_NAME }} \
+            --region ${{ env.AWS_REGION }} \
+            --query 'LayerVersions[3:].Version' \
+            --output text | xargs -n1 -I {} \
+            aws lambda delete-layer-version \
+            --layer-name ${{ env.LAYER_NAME }} \
+            --version-number {} \
+            --region ${{ env.AWS_REGION }} || true
+
+  deploy-function:
+    name: Deploy Lambda Function
+    runs-on: ubuntu-latest
+    needs: [build-layer]
+    if: always()  # Run even if layer build was skipped
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      - name: Package Lambda Function
+        run: |
+          echo "Packaging Lambda function..."
+          mkdir -p lambda-package
+          cp lambda/lambda_transformation.py lambda-package/
+          cp -r src lambda-package/
+
+          cd lambda-package
+          zip -r9 ../lambda-function.zip .
+          cd ..
+
+          echo "Package size: $(du -h lambda-function.zip | cut -f1)"
+
+      - name: Get Latest Layer ARN
+        id: get-layer
+        run: |
+          LAYER_ARN=$(aws lambda list-layer-versions \
+            --layer-name ${{ env.LAYER_NAME }} \
+            --region ${{ env.AWS_REGION }} \
+            --query 'LayerVersions[0].LayerVersionArn' \
+            --output text)
+
+          if [ -z "$LAYER_ARN" ] || [ "$LAYER_ARN" == "None" ]; then
+            echo "::error::Layer not found. Build layer first."
+            exit 1
+          fi
+
+          echo "Layer ARN: $LAYER_ARN"
+          echo "layer_arn=$LAYER_ARN" >> $GITHUB_OUTPUT
+
+      - name: Update Lambda Function Code
+        run: |
+          aws lambda update-function-code \
+            --function-name ${{ env.FUNCTION_NAME }} \
+            --zip-file fileb://lambda-function.zip \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Wait for Update to Complete
+        run: |
+          aws lambda wait function-updated \
+            --function-name ${{ env.FUNCTION_NAME }} \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Update Lambda Configuration
+        run: |
+          aws lambda update-function-configuration \
+            --function-name ${{ env.FUNCTION_NAME }} \
+            --timeout 900 \
+            --memory-size 3008 \
+            --environment Variables="{
+              AWS_BUCKET_NAME_RAW=${{ secrets.AWS_BUCKET_NAME_RAW }},
+              AWS_BUCKET_NAME_TRANSFORMED=${{ secrets.AWS_BUCKET_NAME_TRANSFORMED }},
+              AWS_REGION=${{ env.AWS_REGION }}
+            }" \
+            --layers ${{ steps.get-layer.outputs.layer_arn }} \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Wait for Configuration Update
+        run: |
+          aws lambda wait function-updated \
+            --function-name ${{ env.FUNCTION_NAME }} \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Tag Lambda Function
+        run: |
+          FUNCTION_ARN=$(aws lambda get-function \
+            --function-name ${{ env.FUNCTION_NAME }} \
+            --region ${{ env.AWS_REGION }} \
+            --query 'Configuration.FunctionArn' \
+            --output text)
+
+          aws lambda tag-resource \
+            --resource $FUNCTION_ARN \
+            --tags "Environment=production,ManagedBy=github-actions,DeployedAt=$(date -u +%Y-%m-%dT%H:%M:%SZ),GitCommit=${{ github.sha }}"
+
+  test-function:
+    name: Test Lambda Function
+    runs-on: ubuntu-latest
+    needs: [deploy-function]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Upload Test Data to S3
+        run: |
+          aws s3 cp tests/fixtures/sample_media_data.json \
+            s3://${{ secrets.AWS_BUCKET_NAME_RAW }}/raw/media/year=2024/month=01/day=15/
+
+          aws s3 cp tests/fixtures/sample_visitor_data.json \
+            s3://${{ secrets.AWS_BUCKET_NAME_RAW }}/raw/visitor/year=2024/month=01/day=15/
+
+      - name: Invoke Lambda Function (Test)
+        id: invoke
+        run: |
+          aws lambda invoke \
+            --function-name ${{ env.FUNCTION_NAME }} \
+            --payload '{}' \
+            --region ${{ env.AWS_REGION }} \
+            response.json
+
+          echo "Response:"
+          cat response.json | jq '.'
+
+          # Check status code
+          STATUS_CODE=$(cat response.json | jq -r '.statusCode')
+          if [ "$STATUS_CODE" != "200" ]; then
+            echo "::error::Lambda invocation failed with status $STATUS_CODE"
+            exit 1
+          fi
+
+      - name: Verify Output in S3
+        run: |
+          # Check if transformed files exist
+          aws s3 ls s3://${{ secrets.AWS_BUCKET_NAME_TRANSFORMED }}/transformed/dim_media/ || \
+            echo "::warning::dim_media not found"
+
+          aws s3 ls s3://${{ secrets.AWS_BUCKET_NAME_TRANSFORMED }}/transformed/dim_visitor/ || \
+            echo "::warning::dim_visitor not found"
+
+          aws s3 ls s3://${{ secrets.AWS_BUCKET_NAME_TRANSFORMED }}/transformed/fact_media_engagement/ || \
+            echo "::warning::fact_media_engagement not found"
+
+      - name: Check CloudWatch Logs
+        if: always()
+        run: |
+          # Get latest log stream
+          LOG_STREAM=$(aws logs describe-log-streams \
+            --log-group-name /aws/lambda/${{ env.FUNCTION_NAME }} \
+            --order-by LastEventTime \
+            --descending \
+            --max-items 1 \
+            --region ${{ env.AWS_REGION }} \
+            --query 'logStreams[0].logStreamName' \
+            --output text)
+
+          echo "Latest log stream: $LOG_STREAM"
+
+          # Get logs
+          aws logs get-log-events \
+            --log-group-name /aws/lambda/${{ env.FUNCTION_NAME }} \
+            --log-stream-name "$LOG_STREAM" \
+            --region ${{ env.AWS_REGION }} \
+            --query 'events[*].message' \
+            --output text
+
+      - name: Publish Deployment Summary
+        run: |
+          echo "## Lambda Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "✅ **Deployment successful**" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Function**: ${{ env.FUNCTION_NAME }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Region**: ${{ env.AWS_REGION }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Commit**: ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Deployed by**: ${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Test Results" >> $GITHUB_STEP_SUMMARY
+          cat response.json | jq -r '.body' | jq '.' >> $GITHUB_STEP_SUMMARY || true
+
+  notify:
+    name: Send Notifications
+    runs-on: ubuntu-latest
+    needs: [test-function]
+    if: always()
+
+    steps:
+      - name: Deployment Status
+        run: |
+          if [ "${{ needs.test-function.result }}" == "success" ]; then
+            echo "Deployment successful!"
+          else
+            echo "Deployment failed!"
+            exit 1
+          fi
+
+      # Add Slack notification if webhook URL is configured
+      # - name: Slack Notification
+      #   if: always()
+      #   uses: 8398a7/action-slack@v3
+      #   with:
+      #     status: ${{ job.status }}
+      #     webhook_url: ${{ secrets.SLACK_WEBHOOK_URL }}

@@ -1,0 +1,78 @@
+{
+  "media_id": "v08dlrgr7v",
+  "ingestion_timestamp": "2024-01-15T10:30:00Z",
+  "record_count": 5,
+  "data_type": "media_stats",
+  "records": [
+    {
+      "id": "stat_001",
+      "mediaId": "v08dlrgr7v",
+      "title": "Product Demo Video",
+      "url": "https://example.wistia.com/medias/v08dlrgr7v",
+      "channel": "Website",
+      "createdAt": "2024-01-01T00:00:00Z",
+      "updatedAt": "2024-01-15T10:00:00Z",
+      "plays": 1250,
+      "playRate": 0.78,
+      "totalWatchTime": 67500,
+      "averageWatchTime": 54,
+      "playersCreated": 1600
+    },
+    {
+      "id": "stat_002",
+      "mediaId": "v08dlrgr7v",
+      "title": "Product Demo Video",
+      "url": "https://example.wistia.com/medias/v08dlrgr7v",
+      "channel": "YouTube",
+      "createdAt": "2024-01-01T00:00:00Z",
+      "updatedAt": "2024-01-15T10:00:00Z",
+      "plays": 890,
+      "playRate": 0.65,
+      "totalWatchTime": 48150,
+      "averageWatchTime": 54,
+      "playersCreated": 1369
+    },
+    {
+      "id": "stat_003",
+      "mediaId": "v08dlrgr7v",
+      "title": "Product Demo Video",
+      "url": "https://example.wistia.com/medias/v08dlrgr7v",
+      "channel": "Facebook",
+      "createdAt": "2024-01-01T00:00:00Z",
+      "updatedAt": "2024-01-15T10:00:00Z",
+      "plays": 560,
+      "playRate": 0.52,
+      "totalWatchTime": 30240,
+      "averageWatchTime": 54,
+      "playersCreated": 1077
+    },
+    {
+      "id": "stat_004",
+      "mediaId": "v08dlrgr7v",
+      "title": "Product Demo Video",
+      "url": "https://example.wistia.com/medias/v08dlrgr7v",
+      "channel": "Email",
+      "createdAt": "2024-01-01T00:00:00Z",
+      "updatedAt": "2024-01-15T10:00:00Z",
+      "plays": 325,
+      "playRate": 0.85,
+      "totalWatchTime": 17550,
+      "averageWatchTime": 54,
+      "playersCreated": 382
+    },
+    {
+      "id": "stat_005",
+      "mediaId": "v08dlrgr7v",
+      "title": "Product Demo Video",
+      "url": "https://example.wistia.com/medias/v08dlrgr7v",
+      "channel": "Social Media",
+      "createdAt": "2024-01-01T00:00:00Z",
+      "updatedAt": "2024-01-15T10:00:00Z",
+      "plays": 780,
+      "playRate": 0.60,
+      "totalWatchTime": 42120,
+      "averageWatchTime": 54,
+      "playersCreated": 1300
+    }
+  ]
+}

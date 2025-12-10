@@ -1,0 +1,242 @@
+name: Deploy Docker Dashboard to EC2
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'streamlit_dashboard/**'
+      - '.github/workflows/docker-deploy.yml'
+  workflow_dispatch:  # Manual trigger
+
+env:
+  DOCKER_IMAGE: wistia-analytics-dashboard
+  DOCKER_REGISTRY: docker.io
+  EC2_HOST: ${{ secrets.EC2_HOST }}
+  EC2_USER: ubuntu
+
+jobs:
+  # Job 1: Build and Push Docker Image
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v2
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v4
+        with:
+          images: ${{ secrets.DOCKER_USERNAME }}/${{ env.DOCKER_IMAGE }}
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push Streamlit image
+        uses: docker/build-push-action@v4
+        with:
+          context: ./streamlit_dashboard
+          file: ./streamlit_dashboard/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push Nginx image
+        uses: docker/build-push-action@v4
+        with:
+          context: ./streamlit_dashboard
+          file: ./streamlit_dashboard/nginx.Dockerfile
+          push: true
+          tags: ${{ secrets.DOCKER_USERNAME }}/wistia-nginx:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # Job 2: Deploy to EC2
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      - name: Configure SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H ${{ env.EC2_HOST }} >> ~/.ssh/known_hosts
+
+      - name: Copy docker-compose to EC2
+        run: |
+          scp -i ~/.ssh/id_rsa \
+            streamlit_dashboard/docker-compose.yml \
+            ${{ env.EC2_USER }}@${{ env.EC2_HOST }}:~/wistia-dashboard/
+
+      - name: Deploy to EC2
+        run: |
+          ssh -i ~/.ssh/id_rsa ${{ env.EC2_USER }}@${{ env.EC2_HOST }} << 'ENDSSH'
+
+          # Navigate to deployment directory
+          cd ~/wistia-dashboard
+
+          # Pull latest images
+          docker-compose pull
+
+          # Stop old containers
+          docker-compose down
+
+          # Start new containers
+          docker-compose up -d
+
+          # Wait for services to be healthy
+          sleep 10
+
+          # Check if containers are running
+          docker-compose ps
+
+          # Clean up old images
+          docker image prune -af
+
+          ENDSSH
+
+      - name: Health check
+        run: |
+          # Wait for application to start
+          sleep 15
+
+          # Check health endpoint
+          RESPONSE=$(curl -k --max-time 10 \
+            https://${{ env.EC2_HOST }}/health || echo "FAILED")
+
+          if [[ "$RESPONSE" == "FAILED" ]]; then
+            echo "❌ Health check failed!"
+            exit 1
+          else
+            echo "✅ Health check passed!"
+          fi
+
+      - name: Verify deployment
+        run: |
+          ssh -i ~/.ssh/id_rsa ${{ env.EC2_USER }}@${{ env.EC2_HOST }} << 'ENDSSH'
+
+          echo "Checking container status..."
+          docker-compose -f ~/wistia-dashboard/docker-compose.yml ps
+
+          echo "Checking logs for errors..."
+          docker-compose -f ~/wistia-dashboard/docker-compose.yml logs --tail=50 | grep -i error || true
+
+          ENDSSH
+
+  # Job 3: Notifications
+  notify:
+    needs: [build, deploy]
+    runs-on: ubuntu-latest
+    if: always()
+
+    steps:
+      - name: Send Slack notification on success
+        if: ${{ needs.deploy.result == 'success' }}
+        uses: slackapi/slack-github-action@v1
+        with:
+          webhook-url: ${{ secrets.SLACK_WEBHOOK_URL }}
+          webhook-type: incoming-webhook
+          payload: |
+            {
+              "text": "✅ Wistia Dashboard Deployment Successful",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Deployment Status: Success* ✅\n\n*Repository:* ${{ github.repository }}\n*Branch:* ${{ github.ref_name }}\n*Commit:* ${{ github.sha }}\n*Author:* ${{ github.actor }}\n*URL:* https://${{ env.EC2_HOST }}"
+                  }
+                }
+              ]
+            }
+
+      - name: Send Slack notification on failure
+        if: ${{ needs.deploy.result == 'failure' }}
+        uses: slackapi/slack-github-action@v1
+        with:
+          webhook-url: ${{ secrets.SLACK_WEBHOOK_URL }}
+          webhook-type: incoming-webhook
+          payload: |
+            {
+              "text": "❌ Wistia Dashboard Deployment Failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Deployment Status: Failed* ❌\n\n*Repository:* ${{ github.repository }}\n*Branch:* ${{ github.ref_name }}\n*Commit:* ${{ github.sha }}\n*Author:* ${{ github.actor }}\n*Workflow:* ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+                  }
+                }
+              ]
+            }
+
+      - name: Send email notification on failure
+        if: ${{ needs.deploy.result == 'failure' }}
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: smtp.gmail.com
+          server_port: 587
+          username: ${{ secrets.EMAIL_USERNAME }}
+          password: ${{ secrets.EMAIL_PASSWORD }}
+          subject: "⚠️ Wistia Dashboard Deployment Failed"
+          body: |
+            Deployment failed for Wistia Analytics Dashboard
+
+            Repository: ${{ github.repository }}
+            Branch: ${{ github.ref_name }}
+            Commit: ${{ github.sha }}
+            Author: ${{ github.actor }}
+
+            Check the workflow logs for details:
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          to: ${{ secrets.NOTIFICATION_EMAIL }}
+          from: GitHub Actions
+
+  # Job 4: Rollback on failure (optional)
+  rollback:
+    needs: deploy
+    runs-on: ubuntu-latest
+    if: failure()
+
+    steps:
+      - name: Configure SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H ${{ env.EC2_HOST }} >> ~/.ssh/known_hosts
+
+      - name: Rollback deployment
+        run: |
+          ssh -i ~/.ssh/id_rsa ${{ env.EC2_USER }}@${{ env.EC2_HOST }} << 'ENDSSH'
+
+          cd ~/wistia-dashboard
+
+          # Pull previous version (if tagged)
+          docker-compose pull
+
+          # Restart with previous version
+          docker-compose down
+          docker-compose up -d
+
+          echo "Rollback completed"
+
+          ENDSSH

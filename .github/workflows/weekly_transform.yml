@@ -1,0 +1,258 @@
+name: Weekly Transformation & Load to DWH
+
+# Trigger
+on:
+  schedule:
+    # Run weekly on Monday at 6 AM UTC
+    - cron: '0 6 * * 1'
+  workflow_dispatch:  # Allow manual triggering
+
+env:
+  PYTHON_VERSION: '3.9'
+  AWS_REGION: us-east-1
+
+jobs:
+  transform-data:
+    runs-on: ubuntu-latest
+    
+    permissions:
+      contents: read
+      id-token: write
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+      
+      - name: Install dependencies including PySpark
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyspark>=3.3.0
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Download raw data from S3
+        env:
+          AWS_BUCKET_NAME: ${{ secrets.AWS_BUCKET_NAME }}
+        run: |
+          mkdir -p /tmp/wistia/raw
+          # Download raw data for the past week
+          aws s3 cp s3://$AWS_BUCKET_NAME/raw/media/ /tmp/wistia/raw/media --recursive --exclude "*" --include "*.json"
+          aws s3 cp s3://$AWS_BUCKET_NAME/raw/visitor/ /tmp/wistia/raw/visitor --recursive --exclude "*" --include "*.json"
+      
+      - name: Run PySpark transformation
+        env:
+          SPARK_HOME: /opt/spark
+          PYTHONPATH: /opt/spark/python
+        run: |
+          python -m src.transformation.spark_jobs \
+            --input-path /tmp/wistia/raw \
+            --output-path /tmp/wistia/transformed \
+            --mode production
+      
+      - name: Upload transformed data to S3
+        env:
+          AWS_BUCKET_NAME: ${{ secrets.AWS_BUCKET_NAME }}
+        run: |
+          aws s3 cp /tmp/wistia/transformed/ s3://$AWS_BUCKET_NAME/transformed/$(date +%Y/%m/%d)/ --recursive
+      
+      - name: Upload transformation logs
+        if: always()
+        env:
+          AWS_BUCKET_NAME: ${{ secrets.AWS_BUCKET_NAME }}
+        run: |
+          if [ -d "logs" ]; then
+            aws s3 cp logs/ s3://$AWS_BUCKET_NAME/pipeline-logs/transformation/$(date +%Y/%m/%d)/ --recursive
+          fi
+      
+      - name: Notify failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "❌ Weekly Transformation Failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "❌ *Weekly Transformation Failed*\nRepository: ${{ github.repository }}\nRun: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+  load-to-dwh:
+    needs: transform-data
+    if: success()
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+      
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Download transformed data
+        env:
+          AWS_BUCKET_NAME: ${{ secrets.AWS_BUCKET_NAME }}
+        run: |
+          mkdir -p /tmp/wistia/transformed
+          aws s3 cp s3://$AWS_BUCKET_NAME/transformed/$(date +%Y/%m/%d)/ /tmp/wistia/transformed/ --recursive
+      
+      - name: Load dim_media to DWH
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          REDSHIFT_USER: ${{ secrets.REDSHIFT_USER }}
+          REDSHIFT_PASSWORD: ${{ secrets.REDSHIFT_PASSWORD }}
+        run: |
+          python -m src.storage.database_client \
+            --load-table dim_media \
+            --data-path /tmp/wistia/transformed/dim_media \
+            --mode upsert
+      
+      - name: Load dim_visitor to DWH
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          REDSHIFT_USER: ${{ secrets.REDSHIFT_USER }}
+          REDSHIFT_PASSWORD: ${{ secrets.REDSHIFT_PASSWORD }}
+        run: |
+          python -m src.storage.database_client \
+            --load-table dim_visitor \
+            --data-path /tmp/wistia/transformed/dim_visitor \
+            --mode upsert
+      
+      - name: Load fact_media_engagement to DWH
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          REDSHIFT_USER: ${{ secrets.REDSHIFT_USER }}
+          REDSHIFT_PASSWORD: ${{ secrets.REDSHIFT_PASSWORD }}
+        run: |
+          python -m src.storage.database_client \
+            --load-table fact_media_engagement \
+            --data-path /tmp/wistia/transformed/fact_media_engagement \
+            --mode insert
+      
+      - name: Run post-load data quality checks
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          python -m src.utils.data_quality_checks \
+            --check-type post_load \
+            --database-url $DATABASE_URL
+      
+      - name: Generate ingestion report
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          AWS_BUCKET_NAME: ${{ secrets.AWS_BUCKET_NAME }}
+        run: |
+          python -m src.reporting.generate_reports \
+            --report-type weekly_summary \
+            --output-path /tmp/reports/
+          
+          # Upload report
+          aws s3 cp /tmp/reports/ s3://$AWS_BUCKET_NAME/reports/$(date +%Y/%m/%d)/ --recursive
+      
+      - name: Notify success
+        if: success()
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "✅ Weekly Transformation & Load Completed Successfully",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "✅ *Weekly Transformation & Load Completed*\nRepository: ${{ github.repository }}\nAll data quality checks passed\nTables successfully loaded to DWH"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+      
+      - name: Notify failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "❌ Weekly Load to DWH Failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "❌ *Weekly Load to DWH Failed*\nRepository: ${{ github.repository }}\nRun: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+  # Data quality checks
+  data-quality-checks:
+    needs: load-to-dwh
+    if: success()
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+      
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+      
+      - name: Run comprehensive data quality checks
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          python -m src.utils.data_quality_checks \
+            --check-type comprehensive \
+            --database-url $DATABASE_URL \
+            --output-file /tmp/dq_report.json
+      
+      - name: Upload quality report to S3
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_BUCKET_NAME: ${{ secrets.AWS_BUCKET_NAME }}
+        run: |
+          aws s3 cp /tmp/dq_report.json s3://$AWS_BUCKET_NAME/quality-reports/$(date +%Y/%m/%d)/dq_report.json

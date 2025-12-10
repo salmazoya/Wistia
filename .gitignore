@@ -1,0 +1,110 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+pip-wheel-metadata/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual Environments
+venv/
+ENV/
+env/
+.venv
+venv.bak/
+env.bak/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+.project
+.pydevproject
+.settings/
+*.sublime-project
+*.sublime-workspace
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.hypothesis/
+.nose*
+
+# Environment variables (IMPORTANT: Never commit secrets)
+.env
+.env.local
+.env.*.local
+secrets.yaml
+# Note: config_secrets_template.env is committed with placeholder values only
+
+# Data & Logs
+logs/
+*.log
+data/
+raw_data/
+transformed_data/
+.tmp/
+temp/
+
+# AWS
+.aws/
+aws_credentials
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# OS
+Thumbs.db
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Project specific
+/tmp/
+checkpoints/
+artifacts/
+reports/
+*.pkl
+*.pickle
+.streamlit/
+
+# Docker
+.dockerignore
+docker-compose.override.yml
+
+# Git
+.gitkeep
+
+# Spark
+.spark-warehouse/
+metastore_db/
+derby.log
+
+# Keep these files
+!.gitkeep
+!.github/
+!sql/

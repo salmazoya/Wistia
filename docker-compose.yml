@@ -1,0 +1,118 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database for local development
+  postgres:
+    image: postgres:15-alpine
+    container_name: wistia-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: wistia_analytics
+    ports:
+      - "5432:5432"
+    volumes:
+      # Persist database between container restarts
+      - postgres_data:/var/lib/postgresql/data
+      # Initialize schema on startup
+      - ./sql_ddl_schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - wistia-network
+    labels:
+      - "description=PostgreSQL database for Wistia analytics"
+
+  # pgAdmin for database management UI
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: wistia-pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@example.com
+      PGADMIN_DEFAULT_PASSWORD: admin
+    ports:
+      - "5050:80"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - wistia-network
+    labels:
+      - "description=pgAdmin UI for database management"
+
+  # LocalStack for local AWS testing (optional)
+  localstack:
+    image: localstack/localstack:latest
+    container_name: wistia-localstack
+    environment:
+      SERVICES: s3
+      DEBUG: 1
+      DATA_DIR: /tmp/localstack/data
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+    ports:
+      - "4566:4566"  # All services
+      - "4571:4571"  # S3
+    volumes:
+      - localstack_data:/tmp/localstack
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - wistia-network
+    labels:
+      - "description=LocalStack for local AWS testing"
+
+  # Minio for S3-compatible storage (alternative to LocalStack)
+  # Uncomment if you prefer Minio over LocalStack
+  # minio:
+  #   image: minio/minio:latest
+  #   container_name: wistia-minio
+  #   environment:
+  #     MINIO_ROOT_USER: minioadmin
+  #     MINIO_ROOT_PASSWORD: minioadmin
+  #   ports:
+  #     - "9000:9000"
+  #     - "9001:9001"
+  #   volumes:
+  #     - minio_data:/data
+  #   command: server /data --console-address ":9001"
+  #   networks:
+  #     - wistia-network
+
+volumes:
+  postgres_data:
+    driver: local
+  localstack_data:
+    driver: local
+  # minio_data:
+  #   driver: local
+
+networks:
+  wistia-network:
+    driver: bridge
+
+# ============================================================
+# USAGE GUIDE
+# ============================================================
+# 
+# Start services:
+#   docker-compose up -d
+# 
+# View logs:
+#   docker-compose logs -f postgres
+#   docker-compose logs -f pgadmin
+# 
+# Stop services:
+#   docker-compose down
+# 
+# Access services:
+#   PostgreSQL: postgresql://postgres:postgres@localhost:5432/wistia_analytics
+#   pgAdmin: http://localhost:5050
+#   LocalStack S3: http://localhost:4566
+# 
+# Clean up (remove volumes):
+#   docker-compose down -v
+# 
+# ============================================================
